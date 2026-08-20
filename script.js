@@ -83,19 +83,58 @@ function showSession() {
 function addItemRow(item = {}) {
   const row = document.createElement("tr");
   row.innerHTML = `
-    <td><input class="item-name" type="text" value="${escapeAttribute(item.name || "")}" placeholder="Stage Decoration"></td>
-    <td><input class="item-qty" type="number" min="0" step="0.01" value="${escapeAttribute(item.qty ?? "")}"></td>
-    <td><input class="item-rate" type="number" min="0" step="0.01" value="${escapeAttribute(item.rate ?? "")}"></td>
-    <td class="amount-cell">0</td>
+    <td>
+      <div class="item-name-cell">
+        <select class="item-type">
+          <option value="standard" ${item.type === "standard" ? "selected" : ""}>Standard</option>
+          <option value="category" ${item.type === "category" ? "selected" : ""}>Category</option>
+          <option value="product" ${item.type === "product" ? "selected" : ""}>Product</option>
+        </select>
+        <input class="item-name" type="text" value="${escapeAttribute(item.name || "")}" placeholder="Item/Category/Product Name">
+      </div>
+    </td>
+    <td class="cell-qty"><input class="item-qty" type="number" min="0" step="0.01" value="${item.qty ? escapeAttribute(item.qty) : ""}"></td>
+    <td class="cell-rate"><input class="item-rate" type="number" min="0" step="0.01" value="${item.rate ? escapeAttribute(item.rate) : ""}"></td>
+    <td class="cell-amount amount-cell">0</td>
     <td><button type="button" class="remove-item" aria-label="Remove item">X</button></td>
   `;
-  row.querySelector(".remove-item").addEventListener("click", () => {
+
+  row.querySelector(".remove-item").addEventListener("click", (e) => {
+    e.stopPropagation();
     if (itemsBody.children.length > 1) {
+      const nextToSelect = row.previousElementSibling || row.nextElementSibling;
       row.remove();
+      if (nextToSelect) {
+        selectRow(nextToSelect);
+      }
+      adjustTableSpans();
       updateEverything();
     }
   });
-  itemsBody.appendChild(row);
+
+  row.querySelector(".item-type").addEventListener("change", () => {
+    adjustTableSpans();
+    updateEverything();
+  });
+
+  row.addEventListener("click", (e) => {
+    if (e.target.closest(".remove-item")) return;
+    selectRow(row);
+  });
+
+  row.addEventListener("focusin", () => {
+    selectRow(row);
+  });
+
+  const selectedRow = itemsBody.querySelector("tr.selected-row");
+  if (selectedRow) {
+    selectedRow.after(row);
+  } else {
+    itemsBody.appendChild(row);
+  }
+
+  selectRow(row);
+  adjustTableSpans();
   updateEverything();
 }
 
@@ -114,15 +153,23 @@ function getFormData() {
     paymentMode: cleanText(formData.get("paymentMode")),
     advanceAmount: toNumber(formData.get("advanceAmount")),
     discount: toNumber(formData.get("discount")),
+    discountType: formData.get("discountType") || "flat",
     items: getItems()
   };
 }
 
 function getItems() {
   return Array.from(itemsBody.querySelectorAll("tr")).map((row) => {
-    const qty = toNumber(row.querySelector(".item-qty").value);
-    const rate = toNumber(row.querySelector(".item-rate").value);
+    const typeSelect = row.querySelector(".item-type");
+    const type = typeSelect ? typeSelect.value : "standard";
+    const qtyInput = row.querySelector(".item-qty");
+    const rateInput = row.querySelector(".item-rate");
+    
+    const qty = (type === "product" || !qtyInput) ? 0 : toNumber(qtyInput.value);
+    const rate = (type === "product" || !rateInput) ? 0 : toNumber(rateInput.value);
+    
     return {
+      type,
       name: cleanText(row.querySelector(".item-name").value),
       qty,
       rate,
@@ -133,7 +180,15 @@ function getItems() {
 
 function calculateTotals(data) {
   const subtotal = data.items.reduce((sum, item) => sum + item.amount, 0);
-  const discount = Math.min(data.discount, subtotal);
+  
+  let discount = 0;
+  if (data.discountType === "percent") {
+    const percent = Math.max(0, Math.min(100, data.discount));
+    discount = (subtotal * percent) / 100;
+  } else {
+    discount = Math.min(data.discount, subtotal);
+  }
+  
   const afterDiscount = Math.max(subtotal - discount, 0);
   const tax = data.paymentMode && data.paymentMode.toLowerCase() !== "cash" ? afterDiscount * TAX_RATE : 0;
   const finalAmount = afterDiscount + tax;
@@ -163,12 +218,14 @@ function validateQuotation(data) {
   if (!data.functionType) return "Please enter the function type.";
   if (!data.contact) return "Please enter the contact number.";
   if (!data.paymentMode) return "Please select the mode of payment.";
-  const activeItems = data.items.filter((item) => item.name || item.qty || item.rate);
+  const activeItems = data.items.filter((item) => item.name || item.type === "product" || item.qty || item.rate);
   if (!activeItems.length) return "Please enter at least one item.";
   for (const item of activeItems) {
     if (!item.name) return "Please enter an item name.";
-    if (item.qty <= 0) return "Please enter a valid quantity.";
-    if (item.rate <= 0) return "Please enter a valid rate.";
+    if (item.type !== "product") {
+      if (item.qty <= 0) return "Please enter a valid quantity.";
+      if (item.rate <= 0) return "Please enter a valid rate.";
+    }
   }
   data.items = activeItems;
   return "";
@@ -220,21 +277,16 @@ async function generatePdf(data) {
   const black = [0, 0, 0];
 
   await drawPdfHeader(doc, margin, tableWidth, gold);
-  drawInfoRows(doc, data, margin, 176, tableWidth, gold);
+  drawInfoRows(doc, data, margin, 170, tableWidth, gold);
 
-  const itemRows = data.items.map((item) => [
-    item.name,
-    formatQty(item.qty),
-    formatMoney(item.rate),
-    formatMoney(item.amount)
-  ]);
+  const pdfBody = buildPdfBody(data.items, gold);
 
   doc.autoTable({
-    startY: 310,
+    startY: 320,
     margin: { left: margin, right: margin },
     tableWidth,
     head: [["Item", "Qty", "Rate", "Amount"]],
-    body: itemRows,
+    body: pdfBody,
     theme: "grid",
     styles: {
       font: "helvetica",
@@ -259,9 +311,10 @@ async function generatePdf(data) {
     }
   });
 
+  const discountLabel = data.discountType === "percent" ? `Discount (${data.discount}%)` : "Discount";
   const financialRows = [
     ["Total", "", "", formatMoney(data.subtotal)],
-    ["Discount", "", "", formatMoney(data.discount)],
+    [discountLabel, "", "", formatMoney(data.discount)],
     ["Received", "", "", formatMoney(data.received)],
     ["Balance", "", "", formatMoney(data.balance)]
   ];
@@ -326,7 +379,7 @@ async function drawPdfHeader(doc, margin, tableWidth, gold) {
 function drawInfoRows(doc, data, margin, y, tableWidth, gold) {
   const leftW = tableWidth / 2;
   const labelW = 105;
-  const rowH = 24;
+  const rowH = 22;
   const rows = [
     ["Name:", data.name, "Booked By:", data.bookedBy || "Al Hashmi"],
     ["Address:", data.address, "Setup Ready Time:", formatTime(data.setupReadyTime)],
@@ -374,8 +427,56 @@ function drawNotes(doc, margin, tableWidth) {
 }
 
 function buildPreviewHtml(data, totals) {
-  const rows = data.items.filter((item) => item.name || item.qty || item.rate);
-  const itemRows = rows.length ? rows : [{ name: "", qty: "", rate: "", amount: 0 }];
+  const groups = groupItems(data.items);
+  let htmlRows = "";
+
+  groups.forEach(group => {
+    if (group.type === "standard") {
+      const item = group.item;
+      htmlRows += `
+        <tr>
+          <td>${escapeHtml(item.name)}</td>
+          <td class="num">${escapeHtml(formatQty(item.qty))}</td>
+          <td class="num">${escapeHtml(item.rate === "" ? "" : formatMoney(item.rate))}</td>
+          <td class="num">${escapeHtml(formatMoney(item.amount))}</td>
+        </tr>
+      `;
+    } else if (group.type === "category") {
+      const cat = group.category;
+      const rowspan = group.products.length + 1;
+
+      htmlRows += `
+        <tr class="quote-category-header">
+          <td class="category-name">${escapeHtml(cat.name)}</td>
+          <td class="num" rowspan="${rowspan}">${escapeHtml(formatQty(cat.qty))}</td>
+          <td class="num" rowspan="${rowspan}">${escapeHtml(formatMoney(cat.rate))}</td>
+          <td class="num" rowspan="${rowspan}">${escapeHtml(formatMoney(cat.amount))}</td>
+        </tr>
+      `;
+
+      group.products.forEach(prod => {
+        htmlRows += `
+          <tr class="quote-product-row">
+            <td class="product-name">${escapeHtml(prod.name)}</td>
+          </tr>
+        `;
+      });
+    }
+  });
+
+  if (!htmlRows) {
+    htmlRows = `
+      <tr>
+        <td></td>
+        <td class="num"></td>
+        <td class="num"></td>
+        <td class="num">0</td>
+      </tr>
+    `;
+  }
+
+  const discountLabel = data.discountType === "percent" ? `Discount (${data.discount}%)` : "Discount";
+
   return `
     <article class="quote-sheet">
       <table class="quote-header">
@@ -399,16 +500,9 @@ function buildPreviewHtml(data, totals) {
       <table class="quote-table">
         <thead><tr><th>Item</th><th>Qty</th><th>Rate</th><th>Amount</th></tr></thead>
         <tbody>
-          ${itemRows.map((item) => `
-            <tr>
-              <td>${escapeHtml(item.name)}</td>
-              <td class="num">${escapeHtml(formatQty(item.qty))}</td>
-              <td class="num">${escapeHtml(item.rate === "" ? "" : formatMoney(item.rate))}</td>
-              <td class="num">${escapeHtml(formatMoney(item.amount))}</td>
-            </tr>
-          `).join("")}
+          ${htmlRows}
           <tr class="quote-gold"><td>Total</td><td></td><td></td><td class="num">${formatMoney(totals.subtotal)}</td></tr>
-          <tr class="quote-gold"><td>Discount</td><td></td><td></td><td class="num">${formatMoney(totals.discount)}</td></tr>
+          <tr class="quote-gold"><td>${discountLabel}</td><td></td><td></td><td class="num">${formatMoney(totals.discount)}</td></tr>
           <tr class="quote-gold"><td>Received</td><td></td><td></td><td class="num">${formatMoney(totals.received)}</td></tr>
           <tr class="quote-gold"><td>Balance</td><td></td><td></td><td class="num">${formatMoney(totals.balance)}</td></tr>
         </tbody>
@@ -509,8 +603,10 @@ function loadQuotation(entry) {
   setField("paymentMode", entry.paymentMode);
   setField("advanceAmount", entry.advanceAmount);
   setField("discount", entry.discount);
+  setField("discountType", entry.discountType || "flat");
   itemsBody.innerHTML = "";
   (entry.items && entry.items.length ? entry.items : [{}]).forEach((item) => addItemRow(item));
+  adjustTableSpans();
   updateEverything();
 }
 
@@ -607,4 +703,182 @@ function loadImageData(src) {
     image.onerror = () => resolve(null);
     image.src = src;
   });
+}
+
+function adjustTableSpans() {
+  const rows = Array.from(itemsBody.querySelectorAll("tr"));
+  let currentCategoryRow = null;
+  let productCount = 0;
+
+  // First, reset all cells to visible and remove rowspans
+  rows.forEach(row => {
+    const qtyCell = row.querySelector(".cell-qty");
+    const rateCell = row.querySelector(".cell-rate");
+    const amountCell = row.querySelector(".cell-amount");
+
+    if (qtyCell) {
+      qtyCell.style.display = "";
+      qtyCell.removeAttribute("rowspan");
+    }
+    if (rateCell) {
+      rateCell.style.display = "";
+      rateCell.removeAttribute("rowspan");
+    }
+    if (amountCell) {
+      amountCell.style.display = "";
+      amountCell.removeAttribute("rowspan");
+    }
+  });
+
+  // Calculate and apply spans
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const typeSelect = row.querySelector(".item-type");
+    const type = typeSelect ? typeSelect.value : "standard";
+
+    if (type === "category") {
+      if (currentCategoryRow && productCount > 0) {
+        applyRowspan(currentCategoryRow, productCount + 1);
+      }
+      currentCategoryRow = row;
+      productCount = 0;
+    } else if (type === "product") {
+      if (currentCategoryRow) {
+        productCount++;
+        const qtyCell = row.querySelector(".cell-qty");
+        const rateCell = row.querySelector(".cell-rate");
+        const amountCell = row.querySelector(".cell-amount");
+
+        if (qtyCell) qtyCell.style.display = "none";
+        if (rateCell) rateCell.style.display = "none";
+        if (amountCell) amountCell.style.display = "none";
+      } else {
+        // Fallback if product is added before any category
+        if (typeSelect) typeSelect.value = "standard";
+      }
+    } else {
+      if (currentCategoryRow && productCount > 0) {
+        applyRowspan(currentCategoryRow, productCount + 1);
+      }
+      currentCategoryRow = null;
+      productCount = 0;
+    }
+  }
+
+  // Finalize last group
+  if (currentCategoryRow && productCount > 0) {
+    applyRowspan(currentCategoryRow, productCount + 1);
+  }
+}
+
+function applyRowspan(row, rowspanValue) {
+  const qtyCell = row.querySelector(".cell-qty");
+  const rateCell = row.querySelector(".cell-rate");
+  const amountCell = row.querySelector(".cell-amount");
+
+  if (qtyCell) qtyCell.setAttribute("rowspan", rowspanValue);
+  if (rateCell) rateCell.setAttribute("rowspan", rowspanValue);
+  if (amountCell) amountCell.setAttribute("rowspan", rowspanValue);
+}
+
+function groupItems(items) {
+  const groups = [];
+  let currentGroup = null;
+
+  items.forEach(item => {
+    if (item.type === "category") {
+      if (currentGroup) {
+        groups.push(currentGroup);
+      }
+      currentGroup = {
+        type: "category",
+        category: item,
+        products: []
+      };
+    } else if (item.type === "product") {
+      if (currentGroup) {
+        currentGroup.products.push(item);
+      } else {
+        groups.push({
+          type: "standard",
+          item
+        });
+      }
+    } else {
+      if (currentGroup) {
+        groups.push(currentGroup);
+        currentGroup = null;
+      }
+      groups.push({
+        type: "standard",
+        item
+      });
+    }
+  });
+
+  if (currentGroup) {
+    groups.push(currentGroup);
+  }
+
+  return groups;
+}
+
+function buildPdfBody(items, gold) {
+  const groups = groupItems(items);
+  const body = [];
+
+  groups.forEach(group => {
+    if (group.type === "standard") {
+      const item = group.item;
+      body.push([
+        item.name,
+        formatQty(item.qty),
+        formatMoney(item.rate),
+        formatMoney(item.amount)
+      ]);
+    } else if (group.type === "category") {
+      const cat = group.category;
+      const rowspan = group.products.length + 1;
+
+      body.push([
+        { 
+          content: cat.name, 
+          styles: { fillColor: gold, fontStyle: "bold" } 
+        },
+        { 
+          content: formatQty(cat.qty), 
+          rowSpan: rowspan, 
+          styles: { halign: "center", valign: "middle" } 
+        },
+        { 
+          content: formatMoney(cat.rate), 
+          rowSpan: rowspan, 
+          styles: { halign: "right", valign: "middle" } 
+        },
+        { 
+          content: formatMoney(cat.amount), 
+          rowSpan: rowspan, 
+          styles: { halign: "right", valign: "middle" } 
+        }
+      ]);
+
+      group.products.forEach(prod => {
+        body.push([
+          {
+            content: prod.name,
+            styles: { fontStyle: "italic" }
+          }
+        ]);
+      });
+    }
+  });
+
+  return body;
+}
+
+function selectRow(row) {
+  Array.from(itemsBody.querySelectorAll("tr")).forEach(r => {
+    r.classList.remove("selected-row");
+  });
+  row.classList.add("selected-row");
 }
